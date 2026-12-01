@@ -100,9 +100,13 @@ async fn handle(packet: &[u8], state: &State) -> Option<Vec<u8>> {
     }
 
     match state.upstream.resolve(packet).await {
-        Ok(r) => {
-            state.cache.insert(key, &req, &r);
-            Some(r)
+        Ok(answer) => {
+            // Plain-DNS fallback answers can be forged by anyone on the network path. Kept out of
+            // the cache, a forged one affects only this lookup and can't outlive the outage.
+            if answer.encrypted {
+                state.cache.insert(key, &req, &answer.wire);
+            }
+            Some(answer.wire)
         }
         Err(e) => {
             debug!(error = %e, "upstream failure");
@@ -276,6 +280,29 @@ mod tests {
         m.block_domain("ads.example");
         let up = crate::config::UpstreamConfig { timeout_ms: 200, fallback: vec![], doh: vec![] };
         State::new(m, Upstream::new(&up).unwrap())
+    }
+
+    #[tokio::test]
+    async fn plain_dns_fallback_answers_are_not_cached() {
+        // A plain-DNS server answering every query with a long-lived A record, and no DoH at all,
+        // so every answer comes from the fallback.
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, peer)) = server.recv_from(&mut buf).await {
+                let q = Message::from_vec(&buf[..n]).unwrap();
+                let mut r = base_response(&q, ResponseCode::NoError);
+                r.add_answer(Record::from_rdata(q.queries[0].name().clone(), 3600, RData::A(A(Ipv4Addr::new(192, 0, 2, 1)))));
+                let _ = server.send_to(&r.to_vec().unwrap(), peer).await;
+            }
+        });
+        let up = crate::config::UpstreamConfig { timeout_ms: 500, fallback: vec![addr], doh: vec![] };
+        let state = State::new(Matcher::default(), Upstream::new(&up).unwrap());
+
+        let r = ask(&state, &query("www.example.com.", RecordType::A)).await.unwrap();
+        assert_eq!(r.answers[0].data, RData::A(A(Ipv4Addr::new(192, 0, 2, 1))));
+        assert_eq!(state.cache.len(), 0);
     }
 
     async fn ask(state: &State, req: &Message) -> Option<Message> {
