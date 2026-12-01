@@ -7,10 +7,10 @@ mod rules;
 mod sysdns;
 mod upstream;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use config::Config;
-use std::{collections::HashMap, ffi::OsString, path::Path, process::Command, sync::Arc};
+use std::{collections::HashMap, ffi::OsString, path::{Path, PathBuf}, process::Command, sync::Arc};
 use tokio::sync::Notify;
 
 /// The systemd unit installed by packaging/install.sh.
@@ -186,18 +186,46 @@ fn turn_off() -> Result<()> {
 
 /// Runs the uninstall.sh that the installer put in <prefix>/lib/foxhole, through sudo unless
 /// we're already root.
+///
+/// The prefix comes from where this binary is, and uninstall.sh runs as root (and itself runs
+/// <prefix>/bin/foxhole), so both must be files no one but root could have put there. Otherwise a
+/// copy run from, say, /tmp/foxhole-x86_64-linux/ would run whatever another user left in
+/// /tmp/lib/foxhole/uninstall.sh as root.
 fn uninstall(purge: bool) -> Result<()> {
     let exe = std::env::current_exe()?;
+    let not_installed = |e: anyhow::Error| {
+        anyhow::anyhow!("{e:#}\nRun the installed copy instead (usually /usr/local/bin/foxhole uninstall)")
+    };
+    let exe = root_only(&exe).map_err(not_installed)?;
     let prefix = exe.parent().and_then(|bin| bin.parent()).ok_or_else(|| anyhow::anyhow!("unexpected install location"))?;
     let script = prefix.join("lib/foxhole/uninstall.sh");
     if !script.exists() {
         bail!("{} not found; was Foxhole installed with its install script?", script.display());
     }
+    let script = root_only(&script).map_err(not_installed)?;
     let is_root = Command::new("id").arg("-u").output().is_ok_and(|o| o.stdout.trim_ascii() == b"0");
     if !uninstall_command(&script, prefix, purge, is_root).status()?.success() {
         bail!("uninstall failed");
     }
     Ok(())
+}
+
+/// `path` with every symlink resolved, if it and each directory above it are owned by root and
+/// writable by no one else, so that no other user can have put it there or can swap it out.
+/// Fails otherwise. Callers must use the returned path, which is the one that was checked.
+fn root_only(path: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let real = std::fs::canonicalize(path).with_context(|| format!("resolving {}", path.display()))?;
+    for p in real.ancestors() {
+        let md = std::fs::metadata(p).with_context(|| format!("checking {}", p.display()))?;
+        if md.uid() != 0 {
+            bail!("won't run {} as root: {} isn't owned by root", real.display(), p.display());
+        }
+        if md.mode() & 0o022 != 0 {
+            bail!("won't run {} as root: {} is writable by users other than root", real.display(), p.display());
+        }
+    }
+    Ok(real)
 }
 
 /// `[sudo] env PREFIX=<prefix> sh <script> [--purge]`. PREFIX goes on the command line rather than
@@ -250,5 +278,26 @@ mod tests {
 
         let cmd = uninstall_command(script, prefix, false, true);
         assert_eq!(args(&cmd), ["env", "PREFIX=/opt/fh", "sh", "/opt/fh/lib/foxhole/uninstall.sh"]);
+    }
+
+    #[test]
+    fn root_only_accepts_system_files() {
+        // /bin/sh is a symlink on most distributions; the checked path is where it leads.
+        let sh = root_only(Path::new("/bin/sh")).unwrap();
+        assert!(sh.is_absolute() && !sh.is_symlink());
+    }
+
+    #[test]
+    fn root_only_rejects_files_others_could_plant() {
+        // A copy unpacked under /tmp: the uninstall.sh it would find there could be anyone's.
+        // Rejected even when the tests run as root, since /tmp is writable by everyone.
+        let dir = Path::new("/tmp").join(format!("foxhole-test-{}", std::process::id()));
+        let script = dir.join("lib/foxhole/uninstall.sh");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        let err = root_only(&script).unwrap_err().to_string();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(err.contains("won't run"), "{err}");
+        assert!(root_only(Path::new("/tmp")).is_err());
     }
 }
