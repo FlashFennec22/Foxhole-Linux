@@ -76,6 +76,13 @@ enum DohError {
     Failed(anyhow::Error),
 }
 
+/// An upstream reply, and whether it came over DoH (encrypted, from a server we authenticated) or
+/// over the plain-UDP fallback, which anyone on the network path can read and forge.
+pub struct Answer {
+    pub wire: Vec<u8>,
+    pub encrypted: bool,
+}
+
 /// Forwards raw DNS packets upstream: DoH servers in order (skipping ones that are down), then
 /// plain UDP as a last resort, only once every DoH server is down.
 pub struct Upstream {
@@ -84,6 +91,8 @@ pub struct Upstream {
     fallback: Vec<SocketAddr>,
     timeout: Duration,
     clock: Clock,
+    /// Lookups are currently going out as plain DNS (every DoH server is down).
+    plain: AtomicBool,
 }
 
 impl Upstream {
@@ -115,19 +124,23 @@ impl Upstream {
             fallback: cfg.fallback.clone(),
             timeout: Duration::from_millis(cfg.timeout_ms.max(200)),
             clock: Clock(Instant::now()),
+            plain: AtomicBool::new(false),
         })
     }
 
-    pub async fn resolve(&self, packet: &[u8]) -> Result<Vec<u8>> {
+    pub async fn resolve(&self, packet: &[u8]) -> Result<Answer> {
         for s in &self.servers {
             if s.is_down(self.clock) {
                 continue; // recently failed: don't make every query wait on it again
             }
             let sent = self.clock.now_ms();
             match doh(&self.client, &s.url, packet, self.timeout).await {
-                Ok(r) => {
+                Ok(wire) => {
                     s.answered(self.clock);
-                    return Ok(r);
+                    if self.plain.swap(false, Relaxed) {
+                        info!("DoH is back; no longer sending lookups as plain DNS");
+                    }
+                    return Ok(Answer { wire, encrypted: true });
                 }
                 Err(DohError::Rejected(status)) => {
                     s.answered(self.clock);
@@ -147,8 +160,11 @@ impl Upstream {
         // Unencrypted DNS only when DoH is really unavailable. A query that merely timed out or was
         // refused gets SERVFAIL instead: one slow name must not send every lookup out in plain text.
         if self.servers.iter().all(|s| s.is_down(self.clock)) {
-            debug!("no DoH server available, using plain UDP fallback");
-            return self.udp(packet).await;
+            if !self.plain.swap(true, Relaxed) {
+                warn!("every DoH server is down; sending lookups as unencrypted DNS until one recovers");
+            }
+            let wire = self.udp(packet).await?;
+            return Ok(Answer { wire, encrypted: false });
         }
         Err(anyhow!("no DoH server answered in time"))
     }
@@ -391,8 +407,9 @@ mod tests {
             server.send_to(&reply(&q, q.id, REAL), client).await.unwrap();
         });
         let u = upstream(&[], &[server_addr]);
-        let wire = u.resolve(&query("www.example.", 0x5151).to_vec().unwrap()).await.unwrap();
-        assert_eq!(first_a(&wire), REAL);
+        let a = u.resolve(&query("www.example.", 0x5151).to_vec().unwrap()).await.unwrap();
+        assert_eq!(first_a(&a.wire), REAL);
+        assert!(!a.encrypted);
     }
 
     #[tokio::test]
@@ -402,8 +419,8 @@ mod tests {
             return;
         };
         let u = upstream(&[], &[server]);
-        let wire = u.resolve(&query("www.example.", 7).to_vec().unwrap()).await.unwrap();
-        assert_eq!(first_a(&wire), REAL);
+        let a = u.resolve(&query("www.example.", 7).to_vec().unwrap()).await.unwrap();
+        assert_eq!(first_a(&a.wire), REAL);
     }
 
     #[tokio::test]
@@ -416,8 +433,9 @@ mod tests {
         checks_done(&u).await;
         assert!(!u.servers[0].is_down(u.clock), "a responsive server must stay up");
 
-        let wire = u.resolve(&query("www.example.", 2).to_vec().unwrap()).await.unwrap();
-        assert_eq!(first_a(&wire), REAL);
+        let a = u.resolve(&query("www.example.", 2).to_vec().unwrap()).await.unwrap();
+        assert_eq!(first_a(&a.wire), REAL);
+        assert!(a.encrypted);
         let mut buf = [0u8; 512];
         assert!(fallback.try_recv_from(&mut buf).is_err(), "nothing may go out as plain DNS");
     }
@@ -429,8 +447,9 @@ mod tests {
         let fallback = udp_server("127.0.0.1:0").await.unwrap();
         let u = upstream(&[&format!("http://{closed}/dns-query")], &[fallback]);
 
-        let wire = u.resolve(&query("www.example.", 3).to_vec().unwrap()).await.unwrap();
-        assert_eq!(first_a(&wire), REAL);
+        let a = u.resolve(&query("www.example.", 3).to_vec().unwrap()).await.unwrap();
+        assert_eq!(first_a(&a.wire), REAL);
+        assert!(!a.encrypted, "came from the plain-UDP fallback");
         assert!(u.servers[0].is_down(u.clock));
     }
 
@@ -451,8 +470,9 @@ mod tests {
         assert!(u.resolve(&query("www.example.", 4).to_vec().unwrap()).await.is_err());
         checks_done(&u).await;
         assert!(u.servers[0].is_down(u.clock));
-        let wire = u.resolve(&query("www.example.", 5).to_vec().unwrap()).await.unwrap();
-        assert_eq!(first_a(&wire), REAL);
+        let a = u.resolve(&query("www.example.", 5).to_vec().unwrap()).await.unwrap();
+        assert_eq!(first_a(&a.wire), REAL);
+        assert!(!a.encrypted);
     }
 
     #[test]
