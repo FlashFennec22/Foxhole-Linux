@@ -118,7 +118,8 @@ impl Config {
     /// A commented config.toml with every setting at its default, for the installer to write out.
     pub fn default_toml() -> Result<String> {
         let header = "# Foxhole configuration. Run `foxhole on` after editing to apply it.\n\
-                      # Add more AdGuard-style / hosts / domain lists as extra [[lists]] entries.\n\n";
+                      # Add more AdGuard-style / hosts / domain lists with `foxhole lists add <URL>`,\n\
+                      # or as extra [[lists]] entries.\n\n";
         Ok(format!("{header}{}", toml::to_string_pretty(&Config::default())?))
     }
 

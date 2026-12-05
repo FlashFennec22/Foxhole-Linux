@@ -36,10 +36,15 @@ help once something already installed checks the signatures, such as a future up
     foxhole on           # turn on, now and at boot (also restarts it, to apply config.toml changes)
     foxhole off          # turn off and give DNS back to the network's servers
     foxhole status
+    foxhole lists        # the blocklists, when each was last downloaded, and the total blocked
+    foxhole lists add <https URL> [--name NAME]   # checks it downloads and parses first
+    foxhole lists remove <NAME|URL>
     sudo foxhole run     # foreground debug mode: also points resolved at it until Ctrl+C
     sudo foxhole run --no-system-dns   # just listen on 127.0.0.1:53, don't touch resolved
 
-`on`/`off` go through systemctl, which asks for the admin password (polkit) when needed.
+`on`/`off` go through systemctl, which asks for the admin password (polkit) when needed. `lists add/remove`
+re-run themselves through sudo (only from a root-owned install, as `uninstall` does), edit config.toml in place
+(keeping its comments) and restart the service if it's running.
 Logs: `journalctl -u foxhole`. Config: `/etc/foxhole/config.toml` (root-writable only; the service just
 reads it). Blocklist cache and `stats.json`: `/var/lib/foxhole/`. Outside systemd, the `CONFIGURATION_DIRECTORY`
 and `STATE_DIRECTORY` environment variables override those two paths.
@@ -58,7 +63,10 @@ and `STATE_DIRECTORY` environment variables override those two paths.
    never points at a resolver that isn't there. The drop-in is in /run, so it can't outlive a reboot either.
 5. A failed start is retried after 10 s, growing to 2 minutes; after 5 failures in 10 minutes systemd gives up
    and `foxhole status` says so until `foxhole on`.
-6. Lists refresh every 24h; the last good cache is kept if a download fails.
+6. Lists refresh every 24h; the last good cache is kept if a download fails or isn't a list (a web page, such as
+   an error or captive-portal page, or a file with no usable rules). Every `[[lists]]` entry is
+   downloaded and refreshed the same way, cached under its name, and merged into one set of rules, so a domain on
+   several lists is stored once.
 
 ## Known gaps
 - Only systemd-resolved is supported.
@@ -70,7 +78,9 @@ and `STATE_DIRECTORY` environment variables override those two paths.
 ## Relationship to the Windows version
 This repository started as a copy of [FlashFennec22/Foxhole](https://github.com/FlashFennec22/Foxhole) with its
 history; the Windows-only code (service, tray, installer, updater, ACL handling) was removed. The DNS engine
-(`dns.rs`, `engine.rs`, `rules.rs`, `lists.rs`, `cache.rs`, `upstream.rs`) is unchanged, so fixes to it can be merged:
+(`dns.rs`, `engine.rs`, `rules.rs`, `lists.rs`, `cache.rs`, `upstream.rs`) started out the same, so fixes to it can be
+merged. Some of it has since diverged on purpose: fixes in `upstream.rs` and `dns.rs` from the security audit, and
+`lists.rs` turning away web pages that are downloaded in place of a list.
 
     git fetch upstream
     git merge upstream/main     # expect conflicts only where upstream changed the files replaced or removed here

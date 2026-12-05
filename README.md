@@ -37,6 +37,17 @@ To build it yourself instead (needs a Rust toolchain):
     foxhole on        # turn it back on
     foxhole status
 
+## Can I use other blocklists too?
+
+Yes. Any AdGuard-style, hosts-file or plain-domain list works. Add one by its address and Foxhole keeps it up to date along with the default list:
+
+    foxhole lists                                    # show the lists in use
+    foxhole lists add https://small.oisd.nl/         # add a list (asks for your password)
+    foxhole lists add https://example.com/list.txt --name mylist
+    foxhole lists remove mylist                      # by name or by address
+
+A domain that's on several lists is only counted once. Lists can also unblock domains (`@@||example.com^` rules), and an unblock rule in one list beats a block in another, so only add lists you trust. Domains you add to `allow` or `block` in `/etc/foxhole/config.toml` always win over every list.
+
 ## How do I uninstall it?
 
     foxhole uninstall            # keeps /etc/foxhole/config.toml

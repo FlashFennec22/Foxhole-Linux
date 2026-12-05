@@ -2,12 +2,13 @@ mod cache;
 mod config;
 mod dns;
 mod engine;
+mod listcmd;
 mod lists;
 mod rules;
 mod sysdns;
 mod upstream;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use config::Config;
 use std::{collections::HashMap, ffi::OsString, path::{Path, PathBuf}, process::Command, sync::Arc};
@@ -31,6 +32,12 @@ enum Cmd {
     Off,
     /// Show whether protection is running
     Status,
+    /// Show the blocklists in use, or add or remove one
+    #[command(alias = "list")]
+    Lists {
+        #[command(subcommand)]
+        action: Option<ListsCmd>,
+    },
     /// Turn protection off and remove Foxhole (asks for the admin password)
     Uninstall {
         /// Also remove /etc/foxhole/config.toml and the foxhole system user
@@ -55,6 +62,25 @@ enum Cmd {
     /// Internal (installer): print a config.toml with the default settings
     #[command(hide = true)]
     DefaultConfig,
+}
+
+#[derive(Subcommand)]
+enum ListsCmd {
+    /// Add a blocklist (AdGuard-style, hosts or plain domains) by its https:// URL. It's kept up
+    /// to date like the default list. Asks for the admin password.
+    Add {
+        /// The list's https:// URL
+        url: String,
+        /// A short name to show it by and remove it by [default: made from the URL]
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Remove a blocklist, by its name or URL. Asks for the admin password.
+    #[command(alias = "rm")]
+    Remove {
+        /// The list's name (as `foxhole lists` shows it) or URL
+        list: String,
+    },
 }
 
 /// Logs to stderr; under systemd that ends up in the journal (`journalctl -u foxhole`).
@@ -95,7 +121,49 @@ fn main() -> Result<()> {
             println!("{}", status());
             Ok(())
         }
+        Cmd::Lists { action: None } => listcmd::show(),
+        Cmd::Lists { action: Some(action) } => change_lists(action),
     }
+}
+
+/// Adds or removes a list in config.toml (only root can write it), then restarts the service if
+/// it's running, so that it uses the change right away.
+fn change_lists(action: ListsCmd) -> Result<()> {
+    if !is_root() {
+        return rerun_as_root();
+    }
+    match action {
+        ListsCmd::Add { url, name } => {
+            let added = listcmd::add(&url, name.as_deref())?;
+            println!("Added '{}' ({} rules). Remove it with `foxhole lists remove {}`.", added.name, added.rules, added.name);
+        }
+        ListsCmd::Remove { list } => {
+            let removed = listcmd::remove(&list)?;
+            println!("Removed '{}'.", removed.join("', '"));
+        }
+    }
+    let running = unit_state().get("ActiveState").is_some_and(|s| s == "active");
+    if running {
+        systemctl(&["try-restart", UNIT]).map_err(|e| anyhow!("{e:#}; run `foxhole on` to apply the change"))?;
+        println!("Foxhole restarted with the new lists; it downloads any new one right away.");
+    } else {
+        println!("Foxhole is off; the change applies the next time it's turned on (`foxhole on`).");
+    }
+    Ok(())
+}
+
+/// Runs this same command again through sudo, and exits with its exit status. As for uninstall,
+/// only a copy of foxhole that no other user could have put there is run as root.
+fn rerun_as_root() -> Result<()> {
+    let exe = root_only(&std::env::current_exe()?).map_err(|e| {
+        anyhow!("{e:#}\nRun the installed copy instead (usually /usr/local/bin/foxhole), or this one with sudo")
+    })?;
+    let status = Command::new("sudo").arg(exe).args(std::env::args_os().skip(1)).status()?;
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+fn is_root() -> bool {
+    Command::new("id").arg("-u").output().is_ok_and(|o| o.stdout.trim_ascii() == b"0")
 }
 
 /// Runs the resolver until SIGTERM or Ctrl+C. As the service, systemd (not us) points resolved
@@ -203,8 +271,7 @@ fn uninstall(purge: bool) -> Result<()> {
         bail!("{} not found; was Foxhole installed with its install script?", script.display());
     }
     let script = root_only(&script).map_err(not_installed)?;
-    let is_root = Command::new("id").arg("-u").output().is_ok_and(|o| o.stdout.trim_ascii() == b"0");
-    if !uninstall_command(&script, prefix, purge, is_root).status()?.success() {
+    if !uninstall_command(&script, prefix, purge, is_root()).status()?.success() {
         bail!("uninstall failed");
     }
     Ok(())
