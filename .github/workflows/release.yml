@@ -23,7 +23,7 @@ jobs:
     env:
       TARGET: ${{ matrix.arch }}-unknown-linux-musl
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check the tag matches Cargo.toml
         run: |
@@ -45,7 +45,7 @@ jobs:
           export "CC_$(echo "$TARGET" | tr - _)=musl-gcc"
           packaging/dist.sh ${{ matrix.arch }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: foxhole-${{ matrix.arch }}
           path: dist/foxhole-${{ matrix.arch }}-linux.tar.gz
@@ -57,7 +57,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
